@@ -21,9 +21,7 @@ from flask import Flask, jsonify, render_template, request
 
 
 #use top two lines if running this on jupyter, use bottom two lines if running this in a python app
-#%env AT_API_KEY = "2e2af08463c240dcafa951af7bf55f05"
 #%env RT_TRIP_UPDATES_URL = "https://api.at.govt.nz/realtime/legacy/tripupdates"
-os.environ["AT_API_KEY"] = "2e2af08463c240dcafa951af7bf55f05"
 os.environ["RT_TRIP_UPDATES_URL"] = "https://api.at.govt.nz/realtime/legacy/tripupdates"
 
 STOP_CODE_TARGET = "7445"
