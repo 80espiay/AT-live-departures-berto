@@ -20,8 +20,10 @@ import zipfile
 from flask import Flask, jsonify, render_template, request
 
 
-#use top two lines if running this on jupyter, use bottom two lines if running this in a python app
+#use top line if running this on jupyter, use bottom two lines if running this in a python app for testing
+#%env AT_API_KEY = "[INSERT API KEY HERE]"
 #%env RT_TRIP_UPDATES_URL = "https://api.at.govt.nz/realtime/legacy/tripupdates"
+#os.environ["AT_API_KEY"] = "[INSERT API KEY HERE]"
 os.environ["RT_TRIP_UPDATES_URL"] = "https://api.at.govt.nz/realtime/legacy/tripupdates"
 
 STOP_CODE_TARGET = "7445"
