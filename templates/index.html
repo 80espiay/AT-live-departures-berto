@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AT Bus Departures</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      max-width: 720px;
+      margin: 2rem auto;
+      padding: 0 1rem;
+      color: #111;
+      background: #fafafa;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin-bottom: 1rem;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      align-items: center;
+      margin-bottom: 1rem;
+    }
+    select, input[type="search"] {
+      font-size: 1rem;
+      padding: 0.4rem 0.6rem;
+    }
+    .search-wrap {
+      position: relative;
+      flex: 1;
+      min-width: 220px;
+    }
+    #stop-search {
+      width: 100%;
+      box-sizing: border-box;
+    }
+    #search-results {
+      position: absolute;
+      top: 100%;
+      left: 0;
+      right: 0;
+      margin: 0.25rem 0 0;
+      padding: 0;
+      list-style: none;
+      background: #fff;
+      border: 1px solid #ccc;
+      max-height: 240px;
+      overflow-y: auto;
+      z-index: 10;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
+    }
+    #search-results[hidden] {
+      display: none;
+    }
+    #search-results li {
+      padding: 0.5rem 0.75rem;
+      cursor: pointer;
+      border-bottom: 1px solid #eee;
+    }
+    #search-results li:last-child {
+      border-bottom: none;
+    }
+    #search-results li:hover {
+      background: #f0f4f8;
+    }
+    #search-results li.empty {
+      color: #666;
+      cursor: default;
+    }
+    #search-results li.empty:hover {
+      background: #fff;
+    }
+    #meta {
+      font-size: 0.875rem;
+      color: #555;
+      margin-bottom: 0.75rem;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: #fff;
+      border: 1px solid #ddd;
+    }
+    th, td {
+      text-align: left;
+      padding: 0.6rem 0.75rem;
+      border-bottom: 1px solid #eee;
+    }
+    th {
+      background: #f2f2f2;
+      font-weight: 600;
+    }
+    .cancelled {
+      color: #b00020;
+      font-weight: 600;
+    }
+    footer {
+      margin-top: 1rem;
+      font-size: 0.75rem;
+      color: #666;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1 style="margin: 0; font-size: 1.35rem;">AT Bus Departures</h1>
+  </header>
+
+  <div class="controls">
+    <label>
+      Quick select:
+      <select id="stop-select">
+        <option value="7445" selected>7445: Home, 75 to CBD</option>
+        <option value="7438">7438: Home, 75 to Glen Innes</option>
+        <option value="7401">7401: Newmarket Station, 75 to CBD</option>
+        <option value="7400">7400: Newmarket Station, 75 to Glen Innes</option>
+        <option value="7021">7021: Te Waihorotiu Station, 75 to Glen Innes</option>
+        <option value="1061">1061: Wynyard Quarter, 75 to Glen Innes</option>
+      </select>
+    </label>
+
+    <div class="search-wrap">
+      <input
+        id="stop-search"
+        type="search"
+        placeholder="Search any stop by code or name…"
+        autocomplete="off"
+        aria-label="Search any Auckland bus stop by code or name"
+      >
+      <ul id="search-results" hidden></ul>
+    </div>
+  </div>
+
+  <div id="meta">Loading departures…</div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>Time</th>
+        <th>Route</th>
+        <th>Destination</th>
+        <th>Realtime</th>
+      </tr>
+    </thead>
+    <tbody id="departures-body">
+      <tr><td colspan="4">Loading…</td></tr>
+    </tbody>
+  </table>
+
+  <footer>
+    Data sourced from Auckland Transport (CC BY 4.0).
+  </footer>
+
+  <script>
+    const select = document.getElementById("stop-select");
+    const searchInput = document.getElementById("stop-search");
+    const searchResults = document.getElementById("search-results");
+    const meta = document.getElementById("meta");
+    const tbody = document.getElementById("departures-body");
+
+    let currentStop = select.value;
+    let searchTimer = null;
+
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function selectStop(stopCode, stopName) {
+      currentStop = stopCode;
+
+      // Sync dropdown if it's already an option; otherwise append it once.
+      let option = Array.from(select.options).find((o) => o.value === stopCode);
+      if (!option) {
+        option = document.createElement("option");
+        option.value = stopCode;
+        option.textContent = stopName ? `${stopCode}: ${stopName}` : stopCode;
+        select.appendChild(option);
+      }
+      select.value = stopCode;
+
+      searchResults.hidden = true;
+      searchInput.value = "";
+      loadDepartures();
+    }
+
+    async function loadDepartures() {
+      try {
+        const res = await fetch(`/api/departures?stop=${encodeURIComponent(currentStop)}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+
+        const updated = data.updated_at
+          ? new Date(data.updated_at).toLocaleTimeString("en-NZ", {
+              hour: "numeric",
+              minute: "2-digit",
+            })
+          : "";
+        meta.textContent = `${data.stop_name || `Stop ${currentStop}`} (#${data.stop_code || currentStop}) — updated ${updated}`;
+
+        tbody.innerHTML = "";
+        if (!data.departures || data.departures.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="4">No departures found in the selected window.</td></tr>';
+          return;
+        }
+
+        for (const d of data.departures) {
+          const tr = document.createElement("tr");
+          const statusClass = d.status === "CANCELLED" ? "cancelled" : "";
+          tr.innerHTML = `
+            <td>${escapeHtml(d.time)}</td>
+            <td>${escapeHtml(d.route)}</td>
+            <td>${escapeHtml(d.destination)}</td>
+            <td class="${statusClass}">${escapeHtml(d.status || "")}</td>
+          `;
+          tbody.appendChild(tr);
+        }
+      } catch (err) {
+        meta.textContent = `Failed to load stop ${currentStop}: ${err.message}`;
+        tbody.innerHTML = '<tr><td colspan="4">Error fetching departures.</td></tr>';
+      }
+    }
+
+    async function runStopSearch(query) {
+      const trimmed = query.trim();
+      if (!trimmed) {
+        searchResults.hidden = true;
+        searchResults.innerHTML = "";
+        return;
+      }
+
+      try {
+        const res = await fetch(`/api/stops?q=${encodeURIComponent(trimmed)}&limit=15`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+
+        searchResults.innerHTML = "";
+        if (!data.stops || data.stops.length === 0) {
+          const li = document.createElement("li");
+          li.className = "empty";
+          li.textContent = "No matching stops found.";
+          searchResults.appendChild(li);
+          searchResults.hidden = false;
+          return;
+        }
+
+        for (const s of data.stops) {
+          const code = s.stop_code || s.stop_id;
+          const li = document.createElement("li");
+          li.textContent = `${code} — ${s.stop_name}`;
+          li.addEventListener("click", () => selectStop(code, s.stop_name));
+          searchResults.appendChild(li);
+        }
+        searchResults.hidden = false;
+      } catch (err) {
+        searchResults.innerHTML = "";
+        const li = document.createElement("li");
+        li.className = "empty";
+        li.textContent = `Search error: ${err.message}`;
+        searchResults.appendChild(li);
+        searchResults.hidden = false;
+      }
+    }
+
+    select.addEventListener("change", () => {
+      currentStop = select.value;
+      loadDepartures();
+    });
+
+    searchInput.addEventListener("input", () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => runStopSearch(searchInput.value), 250);
+    });
+
+    // Close search results when clicking outside the search container.
+    document.addEventListener("click", (e) => {
+      if (!e.target.closest(".search-wrap")) {
+        searchResults.hidden = true;
+      }
+    });
+
+    loadDepartures();
+    setInterval(loadDepartures, 30000);
+  </script>
+</body>
+</html>
