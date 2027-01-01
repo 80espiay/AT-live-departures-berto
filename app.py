@@ -238,7 +238,7 @@ def service_day_midnight(service_date: dt.date) -> dt.datetime:
 #realtime caching helpers
 ###
 
-def get_cached_realtime(stop_ids: set[str] | None = None, ttl_seconds: int = 25):
+def get_cached_realtime(stop_ids: set[str] | None = None, ttl_seconds: int = 30):
     """Fetch and cache the AT GTFS-RT feed per TTL for all stops (or a subset)."""
     now = time.monotonic()
     with _RT_CACHE_LOCK:
