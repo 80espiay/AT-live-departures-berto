@@ -10,13 +10,9 @@ import urllib.request
 import zipfile
 from zoneinfo import ZoneInfo
 
-from time import sleep
-
-
-import datetime as dt
 import threading
 import time
-import zipfile
+
 from flask import Flask, jsonify, render_template, request
 
 
@@ -24,7 +20,12 @@ from flask import Flask, jsonify, render_template, request
 #%env AT_API_KEY = "[INSERT API KEY HERE]"
 #%env RT_TRIP_UPDATES_URL = "https://api.at.govt.nz/realtime/legacy/tripupdates"
 #os.environ["AT_API_KEY"] = "[INSERT API KEY HERE]"
-os.environ["RT_TRIP_UPDATES_URL"] = "https://api.at.govt.nz/realtime/legacy/tripupdates"
+
+# Default the GTFS-RT URL if unset; systemd supplies AT_API_KEY from /etc/at-board.env.
+os.environ.setdefault(
+    "RT_TRIP_UPDATES_URL", "https://api.at.govt.nz/realtime/legacy/tripupdates"
+)
+
 
 STOP_CODE_TARGET = "7445"
 #useful bus stop numbers:
@@ -35,11 +36,14 @@ STOP_CODE_TARGET = "7445"
 #- 7021: GI-bound, Te Wai Horotiu Station
 #- 1061: GI-bound, Wynyard Quarter
 
+# Relative path resolves against Gunicorn/systemd WorkingDirectory (/opt/at-board).
 CACHE_DIR = "gtfs_cache"
 GTFS_ZIP_URL = "https://gtfs.at.govt.nz/gtfs.zip"
 GTFS_ZIP_PATH = os.path.join(CACHE_DIR, "gtfs.zip")
 
-# Optional: set AT_API_KEY in your environment for live GTFS-RT Trip Updates.
+
+# Strip accidental quotes/whitespace from env files; enforce HTTPS for RT requests.
+# set AT_API_KEY in your environment for live GTFS-RT Trip Updates.
 # Check https://dev-portal.at.govt.nz/ for current endpoint paths and headers.
 AT_API_KEY = os.environ.get("AT_API_KEY", "").strip().strip('"').strip("'")
 _raw_rt_url = os.environ.get(
@@ -52,25 +56,21 @@ RT_TRIP_UPDATES_URL = _raw_rt_url
 
 NZ_TZ = ZoneInfo("Pacific/Auckland")
 
-
+# Memoized stop lookups keyed by gtfs.zip mtime_ns so reloads only happen on zip swaps.
 _STOPS_CACHE_LOCK = threading.Lock()
 _STOPS_CACHE: dict[str, object] = {"mtime_ns": None, "by_code": {}, "by_id": {}}
 
+# Network-wide GTFS-RT cache (30s TTL) to stay well under AT API rate limits across workers.
 _RT_CACHE_LOCK = threading.Lock()
 _RT_CACHE: dict[str, object] = {"expires_at": 0.0, "data": ({}, set())}
 
 
 
-###
-# GTFS and zipfile loading helpers:
-###
+# ---------------------------------------------------------------------------
+# Static GTFS & zipfile helpers
+# ---------------------------------------------------------------------------
 def ensure_gtfs_zip(max_age_hours: int = 24) -> str:
-    """Download the Auckland Transport GTFS static zip if missing or older than max_age_hours.
-
-    Writes to a temporary file in CACHE_DIR, validates the archive, and atomically
-    replaces GTFS_ZIP_PATH via os.replace(). If a download or validation fails,
-    removes the temporary file and falls back to an existing cached zip if available.
-    """
+    """Download/reuse the cached GTFS static zip using an atomic temp-file swap."""
     os.makedirs(CACHE_DIR, exist_ok=True)
     cache_exists = os.path.exists(GTFS_ZIP_PATH)
 
@@ -85,7 +85,7 @@ def ensure_gtfs_zip(max_age_hours: int = 24) -> str:
 
     tmp_path: str | None = None
     try:
-        # Create the temp file in CACHE_DIR so os.replace() stays on the same volume.
+        # Stage in CACHE_DIR (same filesystem) so os.replace() is atomic and avoids half-written zips.
         with tempfile.NamedTemporaryFile(
             mode="wb",
             dir=CACHE_DIR,
@@ -103,7 +103,7 @@ def ensure_gtfs_zip(max_age_hours: int = 24) -> str:
             tmp_file.flush()
             os.fsync(tmp_file.fileno())
 
-        # Confirm the downloaded file is a readable zip before replacing the cache.
+        # Verify every archive entry before swapping out the serving copy.
         with zipfile.ZipFile(tmp_path, "r") as zf:
             if zf.testzip() is not None:
                 raise zipfile.BadZipFile("Corrupt entry inside GTFS zip.")
@@ -116,7 +116,7 @@ def ensure_gtfs_zip(max_age_hours: int = 24) -> str:
                 os.remove(tmp_path)
             except OSError:
                 pass
-
+        # Fall back to the existing zip if present so transient AT downloads don't take down the board.        
         if cache_exists:
             print(f"[warn] GTFS refresh failed ({exc}); reusing cached {GTFS_ZIP_PATH}.")
             return GTFS_ZIP_PATH
@@ -132,14 +132,14 @@ def ensure_gtfs_zip(max_age_hours: int = 24) -> str:
 
 
 def read_csv_from_zip(zf: zipfile.ZipFile, filename: str) -> list[dict[str, str]]:
-    """Read a UTF-8 CSV file from an open ZipFile and return its rows as a list of dicts."""
+    """Read a UTF-8 (BOM-safe) CSV from an open GTFS zip into row dicts."""
     with zf.open(filename) as raw:
         text = io.TextIOWrapper(raw, encoding="utf-8-sig", newline="")
         return list(csv.DictReader(text))
 
 
 def get_valid_stops(zip_path: str) -> tuple[dict[str, list[dict[str, str]]], dict[str, dict[str, str]]]:
-    """Return cached lookup maps of all valid boarding stops from stops.txt."""
+    """Return cached (by_code, by_id) stop lookups, invalidated by zip mtime."""
     mtime_ns = os.stat(zip_path).st_mtime_ns
     with _STOPS_CACHE_LOCK:
         if _STOPS_CACHE["mtime_ns"] == mtime_ns:
@@ -149,6 +149,7 @@ def get_valid_stops(zip_path: str) -> tuple[dict[str, list[dict[str, str]]], dic
     by_id: dict[str, dict[str, str]] = {}
     with zipfile.ZipFile(zip_path, "r") as zf:
         for s in read_csv_from_zip(zf, "stops.txt"):
+            # Filter out parent stations (1) and entrances/exits (2) which don't have direct boarding times.
             if s.get("location_type") in {"1", "2"}:
                 continue
             stop_id = s.get("stop_id", "").strip()
@@ -162,21 +163,16 @@ def get_valid_stops(zip_path: str) -> tuple[dict[str, list[dict[str, str]]], dic
         _STOPS_CACHE.update({"mtime_ns": mtime_ns, "by_code": by_code, "by_id": by_id})
     return by_code, by_id
 
-###
-#Schedule and time math helpers:
-###
+# ---------------------------------------------------------------------------
+# Schedule & NZ time math helpers
+# ---------------------------------------------------------------------------
 
 def active_service_ids(
     calendar_rows: list[dict[str, str]],
     calendar_dates_rows: list[dict[str, str]],
     target_date: dt.date,
 ) -> set[str]:
-    """Return the set of GTFS service_ids operating on target_date.
-
-    Evaluates regular weekly schedules from calendar.txt, then applies
-    additions (exception_type == '1') and removals (exception_type == '2')
-    from calendar_dates.txt.
-    """
+    """Compute active GTFS service_ids for target_date including calendar exceptions."""
     ymd = target_date.strftime("%Y%m%d")
     weekday_cols = [
         "monday",
@@ -190,10 +186,12 @@ def active_service_ids(
     day_col = weekday_cols[target_date.weekday()]
     active: set[str] = set()
 
+    # Baseline weekly service from calendar.txt.
     for row in calendar_rows:
         if row["start_date"] <= ymd <= row["end_date"] and row.get(day_col) == "1":
             active.add(row["service_id"])
 
+    # Apply holiday/special overrides (1 = added service, 2 = removed service).
     for row in calendar_dates_rows:
         if row["date"] == ymd:
             exc = row.get("exception_type")
@@ -205,17 +203,20 @@ def active_service_ids(
 
 
 def gtfs_time_to_seconds(t: str) -> int:
-    """Convert a GTFS HH:MM:SS timestamp string into total seconds past midnight.
-
-    Supports hours greater than 23 (used by GTFS for trips running past midnight).
-    """
+    """Parse GTFS HH:MM:SS (including >=24h overnight trips) into seconds."""
     parts = t.strip().split(":")
     h, m, s = int(parts[0]), int(parts[1]), int(parts[2])
     return h * 3600 + m * 60 + s
 
 
+
+def service_day_midnight(service_date: dt.date) -> dt.datetime:
+    """Return timezone-aware Pacific/Auckland midnight for a GTFS service date."""
+    return dt.datetime.combine(service_date, dt.time.min, tzinfo=NZ_TZ)
+
+
 def format_seconds_as_nz_time(seconds_since_midnight: int, service_date: dt.date) -> str:
-    """Format GTFS seconds-from-midnight (including >=24h trips) in NZ local time."""
+    """Format GTFS seconds-from-midnight as HH:MM in Pacific/Auckland time."""
     base_midnight = dt.datetime(
         service_date.year,
         service_date.month,
@@ -226,46 +227,19 @@ def format_seconds_as_nz_time(seconds_since_midnight: int, service_date: dt.date
     return departure_dt.strftime("%H:%M")
 
 
-
-def service_day_midnight(service_date: dt.date) -> dt.datetime:
-    """Return timezone-aware midnight in Pacific/Auckland for a GTFS service date."""
-    return dt.datetime.combine(service_date, dt.time.min, tzinfo=NZ_TZ)
-
-
-
-
-###
-#realtime caching helpers
-###
-
-def get_cached_realtime(stop_ids: set[str] | None = None, ttl_seconds: int = 30):
-    """Fetch and cache the AT GTFS-RT feed per TTL for all stops (or a subset)."""
-    now = time.monotonic()
-    with _RT_CACHE_LOCK:
-        if now < _RT_CACHE["expires_at"]:
-            return _RT_CACHE["data"]
-
-    fresh = fetch_realtime_updates(stop_ids=stop_ids)
-    with _RT_CACHE_LOCK:
-        _RT_CACHE["data"] = fresh
-        _RT_CACHE["expires_at"] = time.monotonic() + ttl_seconds
-    return fresh
-
-
+# ---------------------------------------------------------------------------
+# Realtime GTFS-RT fetch & TTL cache
+# ---------------------------------------------------------------------------
 
 def fetch_realtime_updates(
     stop_ids: set[str] | None = None,
     timeout: int = 30,
 ) -> tuple[dict[tuple[str, str], int], set[tuple[str, str]]]:
-    """Fetch AT GTFS-RT trip updates via curl with compression.
-
-    Returns (delays, canceled) where:
-      - delays maps (trip_id, stop_id) -> delay_seconds
-      - canceled contains (trip_id, stop_id) pairs marked CANCELED
-    """
+    """Fetch AT GTFS-RT trip updates via curl; returns (delays, canceled)."""
     if not AT_API_KEY:
         return {}, set()
 
+    # Uses curl for reliable compressed HTTP/TLS handling; redact key in any error logs.
     curl_bin = shutil.which("curl")
     if not curl_bin:
         print("[warn] curl not found; showing scheduled times.")
@@ -322,7 +296,7 @@ def fetch_realtime_updates(
                 canceled.add((trip_id, stop_id))
                 continue
 
-            # Prefer departure delay; fall back to arrival delay if departure omits it.
+            # Departure delay is preferred for boarding boards; arrival is the fallback.
             dep = stu.get("departure") or {}
             arr = stu.get("arrival") or {}
             delay_val = dep.get("delay") if "delay" in dep else arr.get("delay")
@@ -333,20 +307,35 @@ def fetch_realtime_updates(
 
 
 
+def get_cached_realtime(stop_ids: set[str] | None = None, ttl_seconds: int = 30):
+    """Return cached GTFS-RT (delays, canceled) within TTL, else refresh once."""
+    # Monotonic clock avoids TTL jumps when NTP adjusts wall-clock time on Debian.
+    now = time.monotonic()
+    with _RT_CACHE_LOCK:
+        if now < _RT_CACHE["expires_at"]:
+            return _RT_CACHE["data"]
 
-#kept here for testing purposes
-def main(limit: int = 15, window_hours: int = 6) -> None:
-    """Load AT GTFS data, match STOP_CODE_TARGET, and print upcoming departures.
+    fresh = fetch_realtime_updates(stop_ids=stop_ids)
+    with _RT_CACHE_LOCK:
+        _RT_CACHE["data"] = fresh
+        _RT_CACHE["expires_at"] = time.monotonic() + ttl_seconds
+    return fresh
 
-    pulls up to [limit] entries up to [window_hours] hours from now
 
-    Evaluates yesterday's and today's GTFS service days so midnight-crossing
-    trips appear accurately, filters out station/entrance rows, and flags
-    cancelled trips from GTFS-RT.
-    """
+
+
+# ---------------------------------------------------------------------------
+# CLI smoke-test helper
+# ---------------------------------------------------------------------------
+
+def main(limit: int = 15, window_hours: int = 4) -> None:
+    """Print upcoming departures for STOP_CODE_TARGET to stdout (CLI debugging).
+    
+    Pulls up to [limit] entries up to [window_hours] hours from now"""
+    
 
     #small misc delay
-    sleep(0.2)
+    time.sleep(0.2)
 
     zip_path = ensure_gtfs_zip()
     now_nz = dt.datetime.now(NZ_TZ)
@@ -382,6 +371,7 @@ def main(limit: int = 15, window_hours: int = 6) -> None:
         stop_ids = {s["stop_id"] for s in matched_stops}
         stop_label = matched_stops[0].get("stop_name", f"Stop {STOP_CODE_TARGET}")
 
+        # Include yesterday's service day so trips running past midnight (e.g. 25:10) match.
         candidate_dates = [now_nz.date() - dt.timedelta(days=1), now_nz.date()]
         services_by_date = {
             d: active_service_ids(calendar_rows, calendar_dates_rows, d)
@@ -439,6 +429,11 @@ def main(limit: int = 15, window_hours: int = 6) -> None:
 
 
 
+# ---------------------------------------------------------------------------
+# Flask web app & JSON API routes
+# ---------------------------------------------------------------------------
+
+
 app = Flask(__name__)
 
 
@@ -447,11 +442,13 @@ app = Flask(__name__)
 
 @app.get("/")
 def index():
+    """Render the departures dashboard."""
     return render_template("index.html", stop_code=STOP_CODE_TARGET)
 
 
 @app.get("/api/departures")
 def api_departures():
+    """Return upcoming departures merged with cached GTFS-RT delays/cancellations."""
     stop_code = request.args.get("stop", STOP_CODE_TARGET).strip()
     if not stop_code.isalnum() or len(stop_code) > 20:
         return jsonify({"error": "Invalid stop code format"}), 400
@@ -466,6 +463,8 @@ def api_departures():
     stop_label = matched_stops[0].get("stop_name", f"Stop {stop_code}")
     delays, canceled = get_cached_realtime()
 
+    # Clamp query params server-side to bound CPU/memory work per request.
+    # Sets max number of departures to display, and size of time window to select from
     limit = max(1, min(int(request.args.get("limit", 15)), 50))
     window_hours = max(1, min(int(request.args.get("window_hours", 4)), 12))
 
@@ -486,8 +485,8 @@ def api_departures():
         services = active_service_ids(calendar_rows, calendar_dates_rows, today)
 
         rows = []
+        # Stream stop_times.txt rather than loading all rows into memory at once.
         with zf.open("stop_times.txt") as raw:
-            import csv, io
             for row in csv.DictReader(io.TextIOWrapper(raw, encoding="utf-8-sig", newline="")):
                 if row.get("stop_id") not in stop_ids:
                     continue
@@ -502,6 +501,7 @@ def api_departures():
                 is_canceled = key in canceled
                 delay_sec = 0 if is_canceled else delays.get(key, 0)
                 est_sec = sched_sec + delay_sec
+                # Include a 60s grace window so buses that just departed remain visible briefly.
                 if now_sec - 60 <= est_sec <= max_sec:
                     route = routes.get(trip.get("route_id", ""), {})
                     status = "CANCELLED" if is_canceled else ""
@@ -527,6 +527,7 @@ def api_departures():
 
 @app.get("/api/stops")
 def api_stops():
+    """Search cached GTFS stops by code, name, or ID with simple rank ordering."""
     query = request.args.get("q", "").strip().lower()
     limit = max(1, min(int(request.args.get("limit", 25)), 100))
 
@@ -544,6 +545,7 @@ def api_stops():
             if sid:
                 candidates[sid] = row
 
+    # Rank exact code matches ahead of prefix and substring hits for snappy typeahead.
     scored: list[tuple[tuple[int, str, str], dict[str, str]]] = []
     for stop_id, row in candidates.items():
         code = (row.get("stop_code") or "").strip()
@@ -583,6 +585,9 @@ def api_stops():
         "stops": results,
     })
 
-#for testing purposes
+
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000, debug=True)
+    # Keep debug off by default; opt in explicitly for local troubleshooting.
+    debug_enabled = os.environ.get("FLASK_DEBUG", "").lower() in {"1", "true", "yes"}
+    app.run(host="127.0.0.1", port=5000, debug=debug_enabled)
+    
