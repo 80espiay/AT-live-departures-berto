@@ -78,9 +78,29 @@
       background: #fff;
     }
     #meta {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
       font-size: 0.875rem;
       color: #555;
       margin-bottom: 0.75rem;
+      min-height: 1.4em;
+    }
+    .spinner {
+      display: none;
+      width: 14px;
+      height: 14px;
+      border: 2px solid #d0d7de;
+      border-top-color: #0969da;
+      border-radius: 50%;
+      animation: spin 0.7s linear infinite;
+      flex-shrink: 0;
+    }
+    .spinner.active {
+      display: inline-block;
+    }
+    @keyframes spin {
+      to { transform: rotate(360deg); }
     }
     table {
       width: 100%;
@@ -96,6 +116,10 @@
     th {
       background: #f2f2f2;
       font-weight: 600;
+    }
+    tbody.is-loading {
+      opacity: 0.45;
+      transition: opacity 0.15s ease;
     }
     .cancelled {
       color: #b00020;
@@ -138,7 +162,10 @@
     </div>
   </div>
 
-  <div id="meta">Loading departures…</div>
+  <div id="meta" aria-live="polite">
+    <span id="loading-spinner" class="spinner" aria-hidden="true"></span>
+    <span id="meta-text">Loading departures…</span>
+  </div>
 
   <table>
     <thead>
@@ -162,11 +189,13 @@
     const select = document.getElementById("stop-select");
     const searchInput = document.getElementById("stop-search");
     const searchResults = document.getElementById("search-results");
-    const meta = document.getElementById("meta");
+    const spinner = document.getElementById("loading-spinner");
+    const metaText = document.getElementById("meta-text");
     const tbody = document.getElementById("departures-body");
 
     let currentStop = select.value;
     let searchTimer = null;
+    let activeController = null;
 
     function escapeHtml(str) {
       return String(str)
@@ -174,6 +203,15 @@
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;");
+    }
+
+    function setLoading(isLoading, stopCode = currentStop) {
+      spinner.classList.toggle("active", isLoading);
+      tbody.classList.toggle("is-loading", isLoading);
+      select.disabled = isLoading;
+      if (isLoading) {
+        metaText.textContent = `Loading departures for stop ${stopCode}…`;
+      }
     }
 
     function selectStop(stopCode, stopName) {
@@ -195,8 +233,17 @@
     }
 
     async function loadDepartures() {
+      if (activeController) {
+        activeController.abort();
+      }
+      activeController = new AbortController();
+
+      setLoading(true, currentStop);
+
       try {
-        const res = await fetch(`/api/departures?stop=${encodeURIComponent(currentStop)}`);
+        const res = await fetch(`/api/departures?stop=${encodeURIComponent(currentStop)}`, {
+          signal: activeController.signal,
+        });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
 
@@ -206,7 +253,7 @@
               minute: "2-digit",
             })
           : "";
-        meta.textContent = `${data.stop_name || `Stop ${currentStop}`} (#${data.stop_code || currentStop}) — updated ${updated}`;
+        metaText.textContent = `${data.stop_name || `Stop ${currentStop}`} (#${data.stop_code || currentStop}) — updated ${updated}`;
 
         tbody.innerHTML = "";
         if (!data.departures || data.departures.length === 0) {
@@ -226,8 +273,13 @@
           tbody.appendChild(tr);
         }
       } catch (err) {
-        meta.textContent = `Failed to load stop ${currentStop}: ${err.message}`;
+        if (err.name === "AbortError") return;
+        metaText.textContent = `Failed to load stop ${currentStop}: ${err.message}`;
         tbody.innerHTML = '<tr><td colspan="4">Error fetching departures.</td></tr>';
+      } finally {
+        if (!activeController?.signal.aborted) {
+          setLoading(false);
+        }
       }
     }
 
