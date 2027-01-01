@@ -35,8 +35,8 @@ STOP_CODE_TARGET = "7445"
 #- 7021: GI-bound, Te Wai Horotiu Station
 #- 1061: GI-bound, Wynyard Quarter
 
-GTFS_ZIP_URL = "https://gtfs.at.govt.nz/gtfs.zip"
 CACHE_DIR = "gtfs_cache"
+GTFS_ZIP_URL = "https://gtfs.at.govt.nz/gtfs.zip"
 GTFS_ZIP_PATH = os.path.join(CACHE_DIR, "gtfs.zip")
 
 # Optional: set AT_API_KEY in your environment for live GTFS-RT Trip Updates.
