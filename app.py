@@ -54,6 +54,7 @@ if _raw_rt_url.startswith("http://"):
     _raw_rt_url = "https://" + _raw_rt_url[len("http://") :]
 RT_TRIP_UPDATES_URL = _raw_rt_url
 
+# Use IANA zoneinfo rather than fixed UTC+12/+13 offsets so NZ daylight saving stays accurate.
 NZ_TZ = ZoneInfo("Pacific/Auckland")
 
 # Memoized stop lookups keyed by gtfs.zip mtime_ns so reloads only happen on zip swaps.
@@ -704,11 +705,12 @@ def healthz():
 
     # Compute remaining TTL from the 30-second realtime cache without hitting AT's API.
     with _RT_CACHE_LOCK:
-        cached_at = _RT_CACHE.get("fetched_at") or 0.0
-        ttl_sec = _RT_CACHE.get("ttl_sec", 30.0)
-        has_rt_data = bool(_RT_CACHE.get("delays") or _RT_CACHE.get("canceled"))
-        age_sec = max(0.0, now_mono - cached_at) if cached_at else None
-        ttl_remaining_sec = round(max(0.0, ttl_sec - age_sec), 1) if age_sec is not None else 0.0
+        expires_at = float(_RT_CACHE.get("expires_at") or 0.0)
+        delays, canceled = _RT_CACHE.get("data") or ({}, set())
+        has_rt_data = bool(delays or canceled)
+        remaining = max(0.0, expires_at - now_mono)
+        ttl_remaining_sec = round(remaining, 1)
+        age_sec = round(max(0.0, 30.0 - remaining), 1) if expires_at > now_mono else None
 
     # Return 200 for live/warming/cold-but-present; 503 only if the archive is missing.
     http_status = 200 if zip_exists else 503
