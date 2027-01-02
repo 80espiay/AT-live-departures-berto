@@ -108,6 +108,30 @@
       to { transform: rotate(360deg); }
     }
 
+    /* Route filter chips */
+    .route-filters {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+      margin-bottom: 0.75rem;
+    }
+    .route-chip {
+      font-size: 0.8125rem;
+      padding: 0.25rem 0.65rem;
+      border-radius: 999px;
+      border: 1px solid #ccc;
+      background: #fff;
+      color: #222;
+      cursor: pointer;
+    }
+    /* Highlight the currently selected filter chip via aria-pressed for accessibility. */
+    .route-chip[aria-pressed="true"] {
+      background: #0969da;
+      border-color: #0969da;
+      color: #fff;
+      font-weight: 600;
+    }
+
     /* Departures table */
     table {
       width: 100%;
@@ -176,6 +200,9 @@
     <span id="meta-text">Loading departures…</span>
   </div>
 
+  <!-- Toggleable route filter chips populated from the current stop's departures -->
+  <div id="route-filters" class="route-filters" role="group" aria-label="Filter departures by route" hidden></div>
+
   <table>
     <thead>
       <tr>
@@ -201,10 +228,81 @@
     const spinner = document.getElementById("loading-spinner");
     const metaText = document.getElementById("meta-text");
     const tbody = document.getElementById("departures-body");
+    const routeFilters = document.getElementById("route-filters");
 
     let currentStop = select.value;
     let searchTimer = null;
     let activeController = null; // Cancels stale fetches when switching stops quickly.
+    let currentDepartures = [];
+    let activeRouteFilter = "ALL"; // Reset on stop change so stale route chips don't hide everything.
+
+    function renderRouteChips(departures) {
+      // Deduplicate route names and sort naturally so "75" comes before "751".
+      const routes = Array.from(
+        new Set(departures.map((d) => d.route).filter(Boolean))
+      ).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+
+      routeFilters.innerHTML = "";
+      // Hide the chip bar if there's only one route (filtering wouldn't do anything).
+      if (routes.length <= 1) {
+        activeRouteFilter = "ALL";
+        routeFilters.hidden = true;
+        return;
+      }
+
+      // Fall back to "All" if the previously filtered route left the current window.
+      if (activeRouteFilter !== "ALL" && !routes.includes(activeRouteFilter)) {
+        activeRouteFilter = "ALL";
+      }
+
+      const makeChip = (label, value) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "route-chip";
+        btn.textContent = label;
+        btn.setAttribute("aria-pressed", String(activeRouteFilter === value));
+        btn.addEventListener("click", () => {
+          activeRouteFilter = value;
+          renderRouteChips(currentDepartures);
+          renderDeparturesTable();
+        });
+        return btn;
+      };
+
+      routeFilters.appendChild(makeChip("All", "ALL"));
+      for (const route of routes) {
+        routeFilters.appendChild(makeChip(route, route));
+      }
+      routeFilters.hidden = false;
+    }
+
+    function renderDeparturesTable() {
+      const visible = activeRouteFilter === "ALL"
+        ? currentDepartures
+        : currentDepartures.filter((d) => d.route === activeRouteFilter);
+
+      tbody.innerHTML = "";
+      if (visible.length === 0) {
+        const msg = currentDepartures.length === 0
+          ? "No departures found in the selected window."
+          : `No departures for route ${activeRouteFilter}.`;
+        tbody.innerHTML = `<tr><td colspan="4">${escapeHtml(msg)}</td></tr>`;
+        return;
+      }
+
+      for (const d of visible) {
+        const tr = document.createElement("tr");
+        const statusClass = d.status === "CANCELLED" ? "cancelled" : "";
+        tr.innerHTML = `
+          <td>${escapeHtml(d.time)}</td>
+          <td>${escapeHtml(d.route)}</td>
+          <td>${escapeHtml(d.destination)}</td>
+          <td class="${statusClass}">${escapeHtml(d.status || "")}</td>
+        `;
+        tbody.appendChild(tr);
+      }
+    }
+
 
     function escapeHtml(str) {
       return String(str)
@@ -226,7 +324,7 @@
 
     function selectStop(stopCode, stopName) {
       currentStop = stopCode;
-
+      activeRouteFilter = "ALL";
       // Sync dropdown if it's already an option; otherwise append it once.
       let option = Array.from(select.options).find((o) => o.value === stopCode);
       if (!option) {
@@ -246,13 +344,14 @@
       if (activeController) {
         activeController.abort();
       }
-      activeController = new AbortController();
+      const controller = new AbortController();
+      activeController = controller;
 
       setLoading(true, currentStop);
 
       try {
         const res = await fetch(`/api/departures?stop=${encodeURIComponent(currentStop)}`, {
-          signal: activeController.signal,
+          signal: controller.signal,
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
@@ -265,34 +364,29 @@
           : "";
         metaText.textContent = `${data.stop_name || `Stop ${currentStop}`} (#${data.stop_code || currentStop}) — updated ${updated}`;
 
-        tbody.innerHTML = "";
-        if (!data.departures || data.departures.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="4">No departures found in the selected window.</td></tr>';
-          return;
-        }
-
-        for (const d of data.departures) {
-          const tr = document.createElement("tr");
-          const statusClass = d.status === "CANCELLED" ? "cancelled" : "";
-          tr.innerHTML = `
-            <td>${escapeHtml(d.time)}</td>
-            <td>${escapeHtml(d.route)}</td>
-            <td>${escapeHtml(d.destination)}</td>
-            <td class="${statusClass}">${escapeHtml(d.status || "")}</td>
-          `;
-          tbody.appendChild(tr);
-        }
+        // Always update both chips and table together so empty responses clear stale filters.
+        currentDepartures = data.departures || [];
+        renderRouteChips(currentDepartures);
+        renderDeparturesTable();
       } catch (err) {
         if (err.name === "AbortError") return; // Expected when a newer stop selection supersedes this one.
+        currentDepartures = [];
+        renderRouteChips(currentDepartures);
         metaText.textContent = `Failed to load stop ${currentStop}: ${err.message}`;
         tbody.innerHTML = '<tr><td colspan="4">Error fetching departures.</td></tr>';
       } finally {
-        // Avoid clearing loading state if a newer request has already started.
-        if (!activeController?.signal.aborted) {
+        // Only clear loading state if this request is still the active one.
+        if (controller === activeController) {
           setLoading(false);
         }
       }
     }
+
+    select.addEventListener("change", () => {
+      currentStop = select.value;
+      activeRouteFilter = "ALL"; // Match selectStop() so dropdown switches don't keep old chips.
+      loadDepartures();
+    });
 
     async function runStopSearch(query) {
       const trimmed = query.trim();
@@ -334,11 +428,6 @@
         searchResults.hidden = false;
       }
     }
-
-    select.addEventListener("change", () => {
-      currentStop = select.value;
-      loadDepartures();
-    });
 
     // Debounce stop queries slightly to avoid firing on every keystroke.
     searchInput.addEventListener("input", () => {

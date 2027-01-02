@@ -65,6 +65,17 @@ _RT_CACHE_LOCK = threading.Lock()
 _RT_CACHE: dict[str, object] = {"expires_at": 0.0, "data": ({}, set())}
 
 
+# Memoized GTFS schedule tables keyed by gtfs.zip mtime_ns so polls don't re-scan stop_times.txt.
+_SCHEDULE_CACHE_LOCK = threading.Lock()
+_SCHEDULE_CACHE: dict[str, object] = {
+    "mtime_ns": None,
+    "routes": {},
+    "trips": {},
+    "calendar_rows": [],
+    "calendar_dates_rows": [],
+    "stop_times_by_stop_id": {},
+}
+
 
 # ---------------------------------------------------------------------------
 # Static GTFS & zipfile helpers
@@ -162,6 +173,47 @@ def get_valid_stops(zip_path: str) -> tuple[dict[str, list[dict[str, str]]], dic
     with _STOPS_CACHE_LOCK:
         _STOPS_CACHE.update({"mtime_ns": mtime_ns, "by_code": by_code, "by_id": by_id})
     return by_code, by_id
+
+
+def get_schedule_index(zip_path: str) -> dict[str, object]:
+    """Return cached GTFS schedule tables and stop_times grouped by stop_id."""
+    mtime_ns = os.stat(zip_path).st_mtime_ns
+    with _SCHEDULE_CACHE_LOCK:
+        # Reuse the in-memory index until gtfs.zip is atomically replaced on disk.
+        if _SCHEDULE_CACHE["mtime_ns"] == mtime_ns:
+            return _SCHEDULE_CACHE
+
+    stop_times_by_stop_id: dict[str, list[dict[str, str]]] = {}
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        routes = {r["route_id"]: r for r in read_csv_from_zip(zf, "routes.txt")}
+        trips = {t["trip_id"]: t for t in read_csv_from_zip(zf, "trips.txt")}
+        calendar_rows = (
+            read_csv_from_zip(zf, "calendar.txt") if "calendar.txt" in zf.namelist() else []
+        )
+        calendar_dates_rows = (
+            read_csv_from_zip(zf, "calendar_dates.txt")
+            if "calendar_dates.txt" in zf.namelist()
+            else []
+        )
+        # Stream once and bucket by stop_id so lookups in /api/departures are O(1).
+        with zf.open("stop_times.txt") as raw:
+            for row in csv.DictReader(io.TextIOWrapper(raw, encoding="utf-8-sig", newline="")):
+                stop_id = row.get("stop_id", "").strip()
+                if stop_id:
+                    stop_times_by_stop_id.setdefault(stop_id, []).append(row)
+
+    with _SCHEDULE_CACHE_LOCK:
+        _SCHEDULE_CACHE.update({
+            "mtime_ns": mtime_ns,
+            "routes": routes,
+            "trips": trips,
+            "calendar_rows": calendar_rows,
+            "calendar_dates_rows": calendar_dates_rows,
+            "stop_times_by_stop_id": stop_times_by_stop_id,
+        })
+        return _SCHEDULE_CACHE
+
+
 
 # ---------------------------------------------------------------------------
 # Schedule & NZ time math helpers
@@ -470,48 +522,45 @@ def api_departures():
     now_sec = now_nz.hour * 3600 + now_nz.minute * 60 + now_nz.second
     max_sec = now_sec + window_hours * 3600
 
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        routes = {r["route_id"]: r for r in read_csv_from_zip(zf, "routes.txt")}
-        trips = {t["trip_id"]: t for t in read_csv_from_zip(zf, "trips.txt")}
-        calendar_rows = read_csv_from_zip(zf, "calendar.txt") if "calendar.txt" in zf.namelist() else []
-        calendar_dates_rows = (
-            read_csv_from_zip(zf, "calendar_dates.txt")
-            if "calendar_dates.txt" in zf.namelist()
-            else []
-        )
-        services = active_service_ids(calendar_rows, calendar_dates_rows, today)
+    schedule = get_schedule_index(zip_path)
+    routes = schedule["routes"]
+    trips = schedule["trips"]
+    services = active_service_ids(
+        schedule["calendar_rows"],
+        schedule["calendar_dates_rows"],
+        today,
+    )
+    stop_times_by_stop_id = schedule["stop_times_by_stop_id"]
 
-        rows = []
-        # Stream stop_times.txt rather than loading all rows into memory at once.
-        with zf.open("stop_times.txt") as raw:
-            for row in csv.DictReader(io.TextIOWrapper(raw, encoding="utf-8-sig", newline="")):
-                if row.get("stop_id") not in stop_ids:
-                    continue
-                trip = trips.get(row.get("trip_id", ""))
-                if not trip or trip.get("service_id") not in services:
-                    continue
-                dep_str = row.get("departure_time") or row.get("arrival_time")
-                if not dep_str:
-                    continue
-                sched_sec = gtfs_time_to_seconds(dep_str)
-                key = (trip["trip_id"], row["stop_id"])
-                is_canceled = key in canceled
-                delay_sec = 0 if is_canceled else delays.get(key, 0)
-                est_sec = sched_sec + delay_sec
-                # Include a 60s grace window so buses that just departed remain visible briefly.
-                if now_sec - 60 <= est_sec <= max_sec:
-                    route = routes.get(trip.get("route_id", ""), {})
-                    status = "CANCELLED" if is_canceled else ""
-                    if not is_canceled and AT_API_KEY and key in delays:
-                        mins = round(delay_sec / 60)
-                        status = "on time" if mins == 0 else f"{mins:+d} min"
-                    rows.append({
-                        "est_sec": est_sec,
-                        "time": format_seconds_as_nz_time(est_sec, today),
-                        "route": route.get("route_short_name") or route.get("route_id", "?"),
-                        "destination": trip.get("trip_headsign") or route.get("route_long_name") or "",
-                        "status": status,
-                    })
+    rows = []
+    # Only iterate the rows belonging to this stop's stop_id(s), not the whole network.
+    for stop_id in stop_ids:
+        for row in stop_times_by_stop_id.get(stop_id, ()):
+            trip = trips.get(row.get("trip_id", ""))
+            if not trip or trip.get("service_id") not in services:
+                continue
+            dep_str = row.get("departure_time") or row.get("arrival_time")
+            if not dep_str:
+                continue
+            sched_sec = gtfs_time_to_seconds(dep_str)
+            key = (trip["trip_id"], stop_id)
+            is_canceled = key in canceled
+            delay_sec = 0 if is_canceled else delays.get(key, 0)
+            est_sec = sched_sec + delay_sec
+            # Keep buses visible for 60s past departure so late boarders don't miss them.
+            if now_sec - 60 <= est_sec <= max_sec:
+                route = routes.get(trip.get("route_id", ""), {})
+                status = "CANCELLED" if is_canceled else ""
+                if not is_canceled and AT_API_KEY and key in delays:
+                    mins = round(delay_sec / 60)
+                    status = "on time" if mins == 0 else f"{mins:+d} min"
+                rows.append({
+                    "est_sec": est_sec,
+                    "time": format_seconds_as_nz_time(est_sec, today),
+                    "route": route.get("route_short_name") or route.get("route_id", "?"),
+                    "destination": trip.get("trip_headsign") or route.get("route_long_name") or "",
+                    "status": status,
+                })
 
     rows.sort(key=lambda r: r["est_sec"])
     return jsonify({
