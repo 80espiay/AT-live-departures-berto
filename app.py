@@ -77,6 +77,12 @@ _SCHEDULE_CACHE: dict[str, object] = {
 }
 
 
+# Track the latest mtime_ns already warmed or in-flight so polls don't spawn duplicate threads.
+_WARMUP_LOCK = threading.Lock()
+_WARMING_MTIME_NS: int | None = None
+_WARMED_MTIME_NS: int | None = None
+
+
 # ---------------------------------------------------------------------------
 # Static GTFS & zipfile helpers
 # ---------------------------------------------------------------------------
@@ -213,7 +219,41 @@ def get_schedule_index(zip_path: str) -> dict[str, object]:
         })
         return _SCHEDULE_CACHE
 
+def _warm_schedule_index(zip_path: str, mtime_ns: int) -> None:
+    """Build the stop_times schedule index off the request path."""
+    global _WARMING_MTIME_NS, _WARMED_MTIME_NS
+    try:
+        get_schedule_index(zip_path)
+        with _WARMUP_LOCK:
+            _WARMED_MTIME_NS = mtime_ns
+    except Exception as exc:
+        print(f"[warn] Schedule pre-warm failed ({exc}); falling back to on-demand load.")
+    finally:
+        with _WARMUP_LOCK:
+            if _WARMING_MTIME_NS == mtime_ns:
+                _WARMING_MTIME_NS = None
 
+
+def schedule_warmup_if_needed(zip_path: str) -> None:
+    """Start a single background warm-up when gtfs.zip changes."""
+    global _WARMING_MTIME_NS
+    mtime_ns = os.stat(zip_path).st_mtime_ns
+    with _SCHEDULE_CACHE_LOCK:
+        if _SCHEDULE_CACHE["mtime_ns"] == mtime_ns:
+            return
+
+    with _WARMUP_LOCK:
+        if _WARMED_MTIME_NS == mtime_ns or _WARMING_MTIME_NS == mtime_ns:
+            return
+        _WARMING_MTIME_NS = mtime_ns
+
+    # Daemon thread lets Gunicorn workers exit cleanly on reload/shutdown.
+    threading.Thread(
+        target=_warm_schedule_index,
+        args=(zip_path, mtime_ns),
+        name="gtfs-schedule-warmup",
+        daemon=True,
+    ).start()
 
 # ---------------------------------------------------------------------------
 # Schedule & NZ time math helpers
@@ -577,6 +617,10 @@ def api_stops():
     query = request.args.get("q", "").strip().lower()
     limit = max(1, min(int(request.args.get("limit", 25)), 100))
 
+    zip_path = ensure_gtfs_zip()
+    schedule_warmup_if_needed(zip_path)
+    by_code, by_id = get_valid_stops(zip_path)
+
     if not query:
         return jsonify({"query": "", "stops": []})
 
@@ -630,6 +674,65 @@ def api_stops():
         "count": len(results),
         "stops": results,
     })
+
+@app.get("/healthz")
+def healthz():
+    """Return lightweight cache and configuration status for uptime/deploy checks."""
+    now_mono = time.monotonic()
+
+    # Check the on-disk GTFS archive without forcing a download.
+    zip_exists = os.path.exists(GTFS_ZIP_PATH)
+    gtfs_mtime_ns = os.stat(GTFS_ZIP_PATH).st_mtime_ns if zip_exists else None
+
+    # Read schedule cache and background warm-up state under their existing locks.
+    with _SCHEDULE_CACHE_LOCK:
+        cached_mtime_ns = _SCHEDULE_CACHE.get("mtime_ns")
+        stop_index_count = len(_SCHEDULE_CACHE.get("stop_times_by_stop_id") or {})
+
+    with _WARMUP_LOCK:
+        warming_mtime_ns = _WARMING_MTIME_NS
+        warmed_mtime_ns = _WARMED_MTIME_NS
+
+    if gtfs_mtime_ns is None:
+        schedule_status = "missing_zip"
+    elif cached_mtime_ns == gtfs_mtime_ns:
+        schedule_status = "ready"
+    elif warming_mtime_ns == gtfs_mtime_ns:
+        schedule_status = "warming"
+    else:
+        schedule_status = "cold"
+
+    # Compute remaining TTL from the 30-second realtime cache without hitting AT's API.
+    with _RT_CACHE_LOCK:
+        cached_at = _RT_CACHE.get("fetched_at") or 0.0
+        ttl_sec = _RT_CACHE.get("ttl_sec", 30.0)
+        has_rt_data = bool(_RT_CACHE.get("delays") or _RT_CACHE.get("canceled"))
+        age_sec = max(0.0, now_mono - cached_at) if cached_at else None
+        ttl_remaining_sec = round(max(0.0, ttl_sec - age_sec), 1) if age_sec is not None else 0.0
+
+    # Return 200 for live/warming/cold-but-present; 503 only if the archive is missing.
+    http_status = 200 if zip_exists else 503
+    return jsonify({
+        "ok": zip_exists,
+        "at_api_key_set": bool(AT_API_KEY),
+        "gtfs": {
+            "exists": zip_exists,
+            "mtime_ns": gtfs_mtime_ns,
+        },
+        "schedule_cache": {
+            "status": schedule_status,
+            "cached_mtime_ns": cached_mtime_ns,
+            "in_sync": gtfs_mtime_ns is not None and cached_mtime_ns == gtfs_mtime_ns,
+            "indexed_stops": stop_index_count,
+            "warming_mtime_ns": warming_mtime_ns,
+            "warmed_mtime_ns": warmed_mtime_ns,
+        },
+        "realtime_cache": {
+            "has_data": has_rt_data,
+            "age_sec": round(age_sec, 1) if age_sec is not None else None,
+            "ttl_remaining_sec": ttl_remaining_sec,
+        },
+    }), http_status
 
 
 if __name__ == "__main__":
