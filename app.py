@@ -437,9 +437,6 @@ def main(limit: int = 15, window_hours: int = 4) -> None:
 app = Flask(__name__)
 
 
-
-
-
 @app.get("/")
 def index():
     """Render the departures dashboard."""
